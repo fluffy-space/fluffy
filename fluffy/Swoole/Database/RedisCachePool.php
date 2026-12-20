@@ -14,5 +14,6 @@ use Swoole\Database\RedisPool;
  */
 class RedisCachePool extends RedisPool
 {
+    use ReleasesPoolSlots;
     use WaitsForConnection;
 }

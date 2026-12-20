@@ -29,6 +29,8 @@ class PostgreSqlPDOConnector implements IConnector, IDisposable
      * @var bool
      */
     private $used = false;
+    /** Stops retryLost() if fresh connections keep dying; above any sensible poolSize. */
+    private const MAX_DEAD_CONNECTIONS = 64;
     /** How many connections this worker refused to pool because the session was not idle. */
     private static int $notIdleOnRelease = 0;
 
@@ -72,7 +74,7 @@ class PostgreSqlPDOConnector implements IConnector, IDisposable
             // PDOProxy has its own reconnect for this, but it only fires when the handle reports no
             // open transaction - and pdo_pgsql reports a dead connection as PQTRANS_UNKNOWN, which
             // PDO::inTransaction() maps to true, so the built-in retry never runs for pgsql.
-            // Replace the dead connection and run the statement once more on a fresh one.
+            // Replace the dead connection and run the statement again (see retryLost()).
             // A connection that still holds an unconsumed result answers every new statement with
             // "another command is already in progress". Our statement did NOT reach the server, so
             // replaying it is safe whatever it is, including a write, and the connection is dropped
@@ -87,10 +89,37 @@ class PostgreSqlPDOConnector implements IConnector, IDisposable
             if (!$this->canRetry($exception, $query)) {
                 throw $exception;
             }
-            $this->discard();
-            echo '[Server] PostgreSQL connection lost, retrying on a new connection.' . PHP_EOL;
-            return $this->run($query, $fetchMode);
+            return $this->retryLost($exception, $query, $fetchMode);
         }
+    }
+
+    /**
+     * Drop dead connections until the statement runs on a live one.
+     *
+     * A restart kills the WHOLE pool, so the next connection the pool hands out is usually dead
+     * too. Retrying only once made every request use up two dead connections and answer 500 until
+     * the pool was empty (reproduced 2026-12-20). Each turn removes one dead connection, so the loop
+     * ends when the pool opens a fresh one. A failure to CONNECT is thrown at once: the server is
+     * down, not the connection.
+     */
+    private function retryLost(PDOException $exception, string $query, int $fetchMode): array
+    {
+        for ($dropped = 1; $dropped <= self::MAX_DEAD_CONNECTIONS; $dropped++) {
+            if (!isset($this->pg)) {
+                throw $exception;
+            }
+            $this->discard();
+            echo "[Server] PostgreSQL connection lost, retrying on another connection ($dropped dropped)." . PHP_EOL;
+            try {
+                return $this->run($query, $fetchMode);
+            } catch (PDOException $next) {
+                if (!$this->canRetry($next, $query)) {
+                    throw $next;
+                }
+                $exception = $next;
+            }
+        }
+        throw $exception;
     }
 
     /**
